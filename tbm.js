@@ -1,0 +1,629 @@
+/* TBM 충실도 판정 — 북마크로 safe.skons.net 화면 위에서 실행한다.
+ *
+ * - 로그인은 사이트에 이미 되어 있는 상태를 그대로 쓴다(아이디·비밀번호·토큰을 읽거나 보내지 않음).
+ * - 사이트가 스스로 보내는 목록 요청의 조회조건(날짜·조직·승인여부=대기)만 바꿔 넣고, 응답 내용을 받는다.
+ * - 사진은 이 화면에서 직접 받고(10분 유효), 축소한 뒤 Claude API로 보낸다.
+ * - API 키는 이 휴대폰 브라우저(localStorage)에만 저장한다.
+ */
+(() => {
+  "use strict";
+  if (window.__tbmJudge) { window.__tbmJudge.show(); return; }
+
+  const VERSION = "2026-12-14j";
+  const TEST = window.TBM_JUDGE_TEST || null;
+  const SCRIPT_SRC = (document.currentScript && document.currentScript.src) || "";
+  // 스크립트가 있는 폴더 (Netlify: 사이트 루트, GitHub Pages: /tbm-judge/)
+  const BASE = TEST?.base || (SCRIPT_SRC ? new URL(".", SCRIPT_SRC).href.replace(/\/$/, "") : "");
+  const TBM_PATH = "/safety-activity/tbm/";
+  const LIST_RE = /\/safetyactivity\/tbmactivity\/\?/;
+  const DETAIL_RE = /\/safetyactivity\/tbmactivity\/(\d+)\/?(?:\?|$)/;
+  const STORE = "tbmJudge.settings";
+  const FALLBACK_MODELS = new Set(["claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5", "claude-fable-5-2", "claude-fable-5-1"]);
+  const PRICE = { "claude-opus-5-5": [4, 20], "claude-sonnet-5-5": [2, 10], "claude-haiku-5-5": [0.1, 0.5] };
+  const KRW = 1400;
+  const IMG_ORDER = ["작업장 전경", "현장위험성평가 입간판사진", "보호구 사진(안전모)", "보호구 사진(안전화)"];
+  const DEFAULTS = {
+    apiKey: "", model: "claude-opus-5-5", effort: "medium", concurrency: 4,
+    company_name: "SKO", skt_area: "수도권", region_name: "치국설계", team_name: "강북치국설계팀",
+  };
+
+  const loadSettings = () => {
+    let s = {};
+    try { s = JSON.parse(localStorage.getItem(STORE) || "{}"); } catch { /* 무시 */ }
+    const fromBookmark = typeof window.TBM_JUDGE_KEY === "string" && window.TBM_JUDGE_KEY.startsWith("sk-ant-")
+      ? { apiKey: window.TBM_JUDGE_KEY.replace(/\s+/g, "") } : {};
+    return Object.assign({}, DEFAULTS, s, fromBookmark, TEST?.settings || {});
+  };
+  let settings = loadSettings();
+  /* localStorage가 막히거나 가득 찬 경우를 대비해 IndexedDB에도 저장한다 */
+  const idb = (mode, fn) => new Promise((resolve, reject) => {
+    const req = indexedDB.open("tbmJudge", 1);
+    req.onupgradeneeded = () => req.result.createObjectStore("kv");
+    req.onerror = () => reject(req.error);
+    req.onsuccess = () => {
+      const tx = req.result.transaction("kv", mode);
+      const r = fn(tx.objectStore("kv"));
+      tx.oncomplete = () => resolve(r && r.result);
+      tx.onerror = () => reject(tx.error);
+    };
+  });
+  const idbGet = () => idb("readonly", (st) => st.get(STORE)).catch(() => null);
+  const idbSet = (v) => idb("readwrite", (st) => st.put(v, STORE));
+
+  /** 저장 → 성공하면 "", 실패하면 이유 문자열 */
+  const saveSettings = async (s) => {
+    settings = Object.assign({}, settings, s);
+    if (TEST) return "";
+    const errs = [];
+    let ok = false;
+    try {
+      localStorage.setItem(STORE, JSON.stringify(settings));
+      ok = JSON.parse(localStorage.getItem(STORE) || "{}").apiKey === settings.apiKey;
+    } catch (e) { errs.push("localStorage: " + (e.name || e)); }
+    try {
+      await idbSet(JSON.stringify(settings));
+      ok = ok || JSON.parse((await idbGet()) || "{}").apiKey === settings.apiKey;
+    } catch (e) { errs.push("IndexedDB: " + (e.name || e)); }
+    return ok ? "" : errs.join(", ") || "저장 후 다시 읽기 실패";
+  };
+  const maskKey = (k) => (k ? `…${k.slice(-4)}` : "");
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const today = () => new Date().toLocaleDateString("sv-SE"); // YYYY-MM-DD
+  const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+  /* ───────── 사이트 요청 가로채기: 목록 조회조건 바꿔 넣기 + 응답 내용 받기 ───────── */
+  const origFetch = window.fetch.bind(window);
+  let active = false;
+  let overrides = {};
+  const waiters = [];
+
+  const rewrite = (url) => {
+    if (!active || !LIST_RE.test(url)) return url;
+    const u = new URL(url, location.href);
+    for (const [k, v] of Object.entries(overrides)) u.searchParams.set(k, v);
+    return u.toString();
+  };
+  const deliver = (url, text) => {
+    for (const w of [...waiters]) {
+      if (!w.test(url)) continue;
+      waiters.splice(waiters.indexOf(w), 1);
+      try { w.resolve(JSON.parse(text)); } catch (e) { w.reject(e); }
+    }
+  };
+  const waitFor = (test, ms = 25000) => new Promise((resolve, reject) => {
+    const w = { test, resolve, reject };
+    waiters.push(w);
+    setTimeout(() => {
+      const i = waiters.indexOf(w);
+      if (i >= 0) { waiters.splice(i, 1); reject(new Error("사이트 응답이 없습니다(시간 초과)")); }
+    }, ms);
+  });
+
+  const XO = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function (method, url, ...rest) {
+    const u = rewrite(String(url));
+    if (active && /tbmactivity/.test(u)) {
+      this.addEventListener("load", () => {
+        if (this.status !== 200) return;
+        const t = this.responseType === "" || this.responseType === "text" ? this.responseText : JSON.stringify(this.response);
+        deliver(u, t);
+      });
+    }
+    return XO.call(this, method, u, ...rest);
+  };
+  window.fetch = async function (input, init) {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const u = rewrite(url);
+    if (u !== url) input = typeof input === "string" || input instanceof URL ? u : new Request(u, input);
+    const res = await origFetch(input, init);
+    if (active && /tbmactivity/.test(u) && res.ok) res.clone().text().then((t) => deliver(u, t)).catch(() => {});
+    return res;
+  };
+
+  /* ───────── 화면 조작 ───────── */
+  const findButton = (text) => [...document.querySelectorAll("button")].find((b) => b.textContent.trim() === text);
+  const findRow = (id) => [...document.querySelectorAll("tbody tr")].find((tr) => tr.querySelector("td")?.textContent.trim() === String(id));
+  const closeDialog = async () => {
+    for (let i = 0; i < 50; i++) {
+      const btn = document.querySelector('[role="dialog"] button[aria-label="close"]');
+      if (!btn) return;
+      if (i % 10 === 0) btn.click();
+      await sleep(100);
+    }
+  };
+
+  const trace = [];
+  async function collect(onDetail, log) {
+    trace.length = 0;
+    const d = today();
+    // 화면의 '전체'는 서버에서 빈 값이다. 설정에 '전체'라고 써도 빈 값으로 보낸다.
+    const all = (v) => { const t = String(v ?? "").trim(); return t === "전체" ? "" : t; };
+    overrides = {
+      created_at_after: d, created_at_before: d,
+      company_name: all(settings.company_name), skt_area: all(settings.skt_area),
+      region_name: all(settings.region_name), team_name: all(settings.team_name), is_approved: "대기",
+    };
+    if (TEST?.allStatus) overrides.is_approved = "";
+    active = true;
+    try {
+      const btn = findButton("검색");
+      if (!btn) throw new Error("[검색] 버튼을 찾지 못했습니다. TBM 현황 화면에서 실행해 주세요.");
+      let p = waitFor((u) => LIST_RE.test(u));
+      btn.click();
+      let body = await p;
+      const rows = [];
+      log(`대기 ${body.count}건 확인 (표 ${document.querySelectorAll("tbody tr").length}줄)`);
+      for (;;) {
+        await sleep(400);
+        rows.push(...body.results);
+        for (const r of body.results) {
+          if (r.is_approved !== "대기" && !TEST?.allStatus) continue;
+          if (TEST?.limit && rows.length && Object.keys(cards).length >= TEST.limit) break;
+          const tr = findRow(r.id);
+          if (!tr) { log(`${r.id}: 화면 표에서 행을 찾지 못함 (표 ${document.querySelectorAll("tbody tr").length}줄)`); trace.push(`${r.id} 행 없음`); continue; }
+          log(`${r.id} 상세 여는 중…`);
+          const dp = waitFor((u) => { const m = u.match(DETAIL_RE); return !!m && m[1] === String(r.id); });
+          tr.querySelector("td").click();
+          const detail = await dp;
+          await closeDialog();
+          trace.push(`${r.id} 상세 OK`);
+          onDetail(detail, rows);
+        }
+        if (!body.next) break;
+        const nb = document.querySelector('button[aria-label="Go to next page"]');
+        if (!nb) break;
+        p = waitFor((u) => LIST_RE.test(u));
+        nb.click();
+        body = await p;
+      }
+      return rows;
+    } finally {
+      active = false;
+    }
+  }
+
+  /* ───────── 사진: 받기 + 축소(세로로 긴 앱 체크리스트는 나눔) ───────── */
+  async function loadPhoto(img) {
+    const r = await origFetch(img.photo, { mode: "cors", credentials: "omit" });
+    if (!r.ok) throw new Error(`사진 받기 실패 ${r.status} (${img.description})`);
+    return r.blob();
+  }
+  async function toParts(blob, maxEdge = 1568) {
+    const bmp = await createImageBitmap(blob);
+    const { width: w, height: h } = bmp;
+    const ranges = [];
+    if (h > 2.2 * w) {
+      const step = Math.round(w * 1.3), th = Math.round(w * 1.4);
+      for (let top = 0; top < h; top += step) {
+        ranges.push([top, Math.min(h, top + th)]);
+        if (top + th >= h) break;
+      }
+    } else ranges.push([0, h]);
+    return ranges.map(([t, b]) => {
+      const sh = b - t, s = Math.min(1, maxEdge / Math.max(w, sh));
+      const c = document.createElement("canvas");
+      c.width = Math.round(w * s); c.height = Math.round(sh * s);
+      c.getContext("2d").drawImage(bmp, 0, t, w, sh, 0, 0, c.width, c.height);
+      return c.toDataURL("image/jpeg", 0.85).split(",")[1];
+    });
+  }
+
+  /* ───────── 판정 ───────── */
+  let CRITERIA = TEST?.criteria || null;
+  async function loadCriteria() {
+    if (CRITERIA) return CRITERIA;
+    const r = await origFetch(`${BASE}/criteria.json?v=${Date.now()}`);
+    if (!r.ok) throw new Error("점검기준(criteria.json)을 불러오지 못했습니다");
+    CRITERIA = await r.json();
+    return CRITERIA;
+  }
+
+  function buildSystem(c) {
+    const rows = c.items.filter((i) => /^\d+$/.test(i.no))
+      .map((i) => `${i.no}. [${i["구분"]}] ${i["점검항목"]} — 미흡 기준: ${i["미흡기준"]} (근거: ${i["판단근거"]})`).join("\n");
+    return `당신은 통신 현장 TBM(작업 전 안전점검) 등록 건의 충실도를 점검하는 안전관리 보조자입니다.
+TBM 1건의 등록 정보와 사진(작업장 전경, 입간판/체크리스트, 안전모, 안전화, 기타)을 보고 아래 점검기준(${c.version})으로 판정합니다.
+
+[점검기준]
+${rows}
+
+[판정 방법]
+- 기준에 해당하는 문제만 findings에 넣습니다. 문제가 없으면 result는 "적합", findings는 빈 목록.
+- 하나라도 미흡이면 result는 "미흡". 미흡은 없고 애매한 항목만 있으면 "확인필요".
+- 3번(안전화)은 명백히 안전화가 아닌 경우만 미흡이고, 애매하면 지적하지 않습니다.
+- 5번은 높은 곳에 사람이 있는 경우에만 봅니다. 애매하면 확인필요.
+- 7번은 위험등급이 C1일 때만 봅니다. 전경이나 다른 사진의 작업 위치에 중계기·안테나·장비함·철탑·강관주 등 장비가 분명히 보이거나 옥상 등 위험 구간이면 미흡.
+  · 사진에 실제로 보이는 것만 근거로 합니다. 작업명·작업내용에 '강관주', '중계기' 같은 말이 있어도 그것만으로 미흡이 아닙니다(신규 설치 자리 조사·기초설계일 수 있음).
+  · 멀리 배경에 작게·흐릿하게 보이는 기둥이나 구조물은 장비로 보지 않습니다. 장비인지 애매하면 확인필요.
+- 8~12번은 입간판(종이 체크리스트 사진 또는 앱 체크리스트 이미지)을 읽어 판단합니다.
+  · 9번: 투입인원 칸에 손으로 쓴 이름은 서명으로 인정합니다. 인쇄·라벨·앱 입력 이름만 있고 서명이 없으면 미흡, 칸이 비어 있어도 미흡.
+  · 11번: '공통사항' 칸의 체크만 봅니다. 혹서기·혹한기 용품, 현장특성 칸의 체크는 공통사항이 아닙니다.
+  · 12번: 현장특성·건설장비·공통사항·혹서기·혹한기 칸 어디든 '기타'에 체크하고 괄호가 비어 있으면 미흡.
+- 사진을 읽을 수 없어 판단이 안 되면 그 항목을 확인필요로 둡니다.
+- reason은 '현재 상태'입니다. 지금 어떻게 되어 있는지만 25자 이내로 씁니다.
+- fix는 '조치'입니다. 작성자가 무엇을 하면 기준에 맞는지 25자 이내로 씁니다.
+  예) 7번: reason "C1 등록, 전경에 옥탑 안테나" / fix "작업유형·등급 C2 이상으로 수정"
+      9번: reason "투입인원 이름만 인쇄, 서명 없음" / fix "투입인원 전원 서명 받기"
+      11번: reason "공통사항 체크 없음" / fix "해당 공통사항 체크"
+      12번: reason "현장특성 '기타' 체크, 내용 빈칸" / fix "'기타' 괄호에 내용 적기"
+      4번: reason "후드티 착용" / fix "작업복으로 갈아입고 재촬영"
+- 현장 작업자가 바로 알아듣도록 쉬운 말로 씁니다.`;
+  }
+
+  function summarize(d) {
+    const w = d.work_id || {};
+    const targets = Object.values(w.work_target_json_name || {}).join(", ") || w.work_target_text || "-";
+    const facility = (w.facility_risks || []).map((f) => f.final_grade || "-").join(", ") || "-";
+    const comp = (d.companion || []).length;
+    return [
+      `TBM ID: ${d.id}`,
+      `작성자: ${w.worker_name} (${w.worker_team}), 동행자 ${comp}명 → 투입인원 ${comp + 1}명`,
+      `작업유형: ${w.work_type} / 작업 위험등급: ${w.work_grade} / 시설물 위험등급: ${facility}`,
+      `작업명: ${w.work_name} / 작업내용: ${w.work_content} / 무선국 구분: ${w.workinfo_type}`,
+      `작업대상(국소): ${targets}`,
+      `작업시간: ${w.work_start_datetime} ~ ${w.work_end_datetime}`,
+      `현장 위험요소(입력): ${w.work_risk_desc_on_eye || "-"} / 해소방법(입력): ${w.work_risk_correct_action_on_eye || "-"}`,
+    ].join("\n");
+  }
+
+  function ruleChecks(d, dupOf) {
+    const w = d.work_id || {};
+    const kinds = new Set((d.tbm_act_images || []).map((i) => i.description));
+    const f = [], notes = [];
+    if (!kinds.has("현장위험성평가 입간판사진")) f.push(["1", "미흡", "입간판 사진 없음", "체크리스트(입간판) 사진 첨부"]);
+    if (!kinds.has("보호구 사진(안전모)")) f.push(["2", "확인필요", "안전모 사진 없음", "안전모 착용 사진 첨부"]);
+    if (!kinds.has("보호구 사진(안전화)")) f.push(["3", "확인필요", "안전화 사진 없음", "안전화 착용 사진 첨부"]);
+    if (!kinds.has("작업장 전경")) f.push(["6", "확인필요", "작업장 전경 사진 없음", "작업장 전경 사진 첨부"]);
+    if (dupOf[d.id]) f.push(["중복", "미흡", `${dupOf[d.id]}과 같은 작업 중복 등록`, "중복 건 삭제"]);
+    return { f, notes };
+  }
+
+  function findDuplicates(rows) {
+    const groups = {};
+    for (const r of rows) {
+      const w = r.work_id || {};
+      const key = JSON.stringify([w.worker_name, (w.work_start_datetime || "").slice(0, 10),
+        [...(w.work_target_json || [])].sort().join("|") || w.work_target_text]);
+      (groups[key] ||= []).push(r.id);
+    }
+    const dup = {};
+    for (const ids of Object.values(groups)) {
+      if (ids.length < 2) continue;
+      const first = Math.min(...ids);
+      for (const i of ids) if (i !== first) dup[i] = first;
+    }
+    return dup;
+  }
+
+  const SCHEMA = {
+    type: "object",
+    properties: {
+      result: { type: "string", enum: ["적합", "미흡", "확인필요"] },
+      findings: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            no: { type: "string", description: "점검기준 번호" },
+            level: { type: "string", enum: ["미흡", "확인필요"] },
+            reason: { type: "string", description: "현재 상태(25자 이내)" },
+            fix: { type: "string", description: "조치(25자 이내)" },
+          },
+          required: ["no", "level", "reason", "fix"],
+          additionalProperties: false,
+        },
+      },
+    },
+    required: ["result", "findings"],
+    additionalProperties: false,
+  };
+
+  const usage = [];
+  async function callClaude(system, content) {
+    const s = settings;
+    const body = {
+      model: s.model, max_tokens: 8000,
+      system: [{ type: "text", text: system, cache_control: { type: "ephemeral" } }],
+      messages: [{ role: "user", content }],
+      output_config: { effort: s.effort, format: { type: "json_schema", schema: SCHEMA } },
+    };
+    const headers = {
+      "content-type": "application/json", "x-api-key": s.apiKey,
+      "anthropic-version": "2023-06-01", "anthropic-dangerous-direct-browser-access": "true",
+    };
+    if (FALLBACK_MODELS.has(s.model)) { body.fallbacks = "default"; headers["anthropic-beta"] = "server-side-fallback-2026-07-01"; }
+    let r;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      r = await origFetch("https://api.anthropic.com/v1/messages", { method: "POST", headers, body: JSON.stringify(body) });
+      if (r.status !== 429 && r.status !== 529 && r.status < 500) break;
+      await sleep(2000 * (attempt + 1));
+    }
+    const j = await r.json().catch(() => ({}));
+    if (r.status === 401) throw new Error("API 키가 맞지 않습니다(설정 확인)");
+    if (!r.ok) throw new Error(`API 오류 ${r.status}: ${(j.error && j.error.message) || ""}`.slice(0, 140));
+    usage.push([s.model, j.usage || {}]);
+    if (j.stop_reason === "refusal") throw new Error("AI가 판정을 거절함");
+    const text = (j.content || []).filter((b) => b.type === "text").map((b) => b.text).join("");
+    try { return JSON.parse(text); } catch { throw new Error(`AI 응답 해석 실패 (${j.stop_reason})`); }
+  }
+
+  async function judgeOne(d, criteria) {
+    const imgs = [...(d.tbm_act_images || [])].sort((a, b) => {
+      const ia = IMG_ORDER.indexOf(a.description), ib = IMG_ORDER.indexOf(b.description);
+      return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
+    });
+    const content = [{ type: "text", text: summarize(d) }];
+    const thumbs = [];
+    for (const img of imgs) {
+      const blob = await loadPhoto(img);
+      thumbs.push({ label: img.description, url: URL.createObjectURL(blob) });
+      const parts = await toParts(blob);
+      content.push({ type: "text", text: `[사진: ${img.description}]` + (parts.length > 1 ? ` (${parts.length}조각, 위→아래 순)` : "") });
+      for (const b64 of parts) content.push({ type: "image", source: { type: "base64", media_type: "image/jpeg", data: b64 } });
+    }
+    content.push({ type: "text", text: "위 TBM 1건을 점검기준으로 판정하세요." });
+    d.__thumbs = thumbs;
+    return callClaude(buildSystem(criteria), content);
+  }
+
+  function costKRW() {
+    let usd = 0;
+    for (const [m, u] of usage) {
+      const [pi, po] = PRICE[m] || [4, 20];
+      const cin = (u.input_tokens || 0) + 1.25 * (u.cache_creation_input_tokens || 0) + 0.05 * (u.cache_read_input_tokens || 0);
+      usd += (cin * pi + (u.output_tokens || 0) * po) / 1e6;
+    }
+    return Math.round(usd * KRW);
+  }
+
+  /* ───────── 화면(UI) ───────── */
+  const host = document.createElement("div");
+  host.style.cssText = "position:fixed;inset:0;z-index:2147483647;pointer-events:none;";
+  const root = host.attachShadow({ mode: "open" });
+  root.innerHTML = `
+<style>
+  *{box-sizing:border-box;font-family:-apple-system,"Malgun Gothic","Apple SD Gothic Neo",sans-serif}
+  .panel,.panel *{-webkit-user-select:text;user-select:text;-webkit-touch-callout:default;touch-action:manipulation}
+  input,select,textarea{-webkit-user-select:auto!important;user-select:auto!important;pointer-events:auto}
+  .panel{pointer-events:auto;position:absolute;right:0;top:0;bottom:0;width:min(480px,100%);background:#f6f7f9;color:#1d2329;
+    box-shadow:-4px 0 24px rgba(0,0,0,.25);display:flex;flex-direction:column;font-size:15px}
+  .panel.min{top:auto;height:52px;width:auto;left:auto;border-radius:12px 0 0 0}
+  /* 휴대폰: 위쪽은 사이트 조회 화면이 보이게, 판정 창은 아래쪽 절반 */
+  @media (max-width:700px){
+    .panel{top:auto;left:0;right:0;width:100%;height:55%;border-radius:14px 14px 0 0;box-shadow:0 -4px 24px rgba(0,0,0,.25)}
+    .panel.big{height:92%}
+    .panel.min{left:auto;width:auto;height:52px;border-radius:12px 0 0 0}
+    header{border-radius:14px 14px 0 0}
+  }
+  header{display:flex;align-items:center;gap:8px;padding:12px 14px;background:#1f3a5f;color:#fff}
+  header b{flex:1;font-size:16px}
+  header button{background:none;border:0;color:#fff;font-size:20px;padding:2px 6px;cursor:pointer}
+  .body{flex:1;overflow:auto;padding:12px}
+  .min .body{display:none}
+  .row{display:flex;gap:8px;align-items:center;margin-bottom:10px}
+  .go{flex:1;background:#1f6feb;color:#fff;border:0;border-radius:10px;padding:14px;font-size:17px;font-weight:700;cursor:pointer}
+  .go:disabled{background:#8aa4c8}
+  .cond{font-size:13px;color:#57606a;margin-bottom:10px}
+  .status{font-size:13px;color:#57606a;white-space:pre-line;margin:6px 0 10px}
+  .sum{background:#fff;border-radius:10px;padding:10px 12px;margin-bottom:10px;font-weight:600}
+  .card{background:#fff;border-radius:10px;padding:10px 12px;margin-bottom:10px;border-left:6px solid #aaa}
+  .card.미흡{border-color:#d1242f}.card.확인필요{border-color:#d4a72c}.card.직접확인{border-color:#8250df}.card.적합{border-color:#2da44e}.card.대기중{border-color:#c0c4ca}
+  .card .h{font-weight:700}
+  .badge{display:inline-block;border-radius:6px;padding:1px 7px;font-size:13px;color:#fff;margin-left:4px}
+  .b미흡{background:#d1242f}.b확인필요{background:#bf8700}.b직접확인{background:#8250df}.b적합{background:#2da44e}.b대기중{background:#8c959f}
+  .f{margin-top:8px;padding-top:8px;border-top:1px dashed #d0d7de}
+  .f .t{font-weight:600}.f .n{color:#57606a}.f .x{color:#0b5cad}
+  .note{margin-top:6px;color:#8250df;font-size:13px}
+  .photos{display:none;margin-top:8px;gap:6px;flex-wrap:wrap}.photos.on{display:flex}
+  .photos figure{margin:0;width:calc(50% - 3px)}.photos img{width:100%;border-radius:6px}.photos figcaption{font-size:11px;color:#57606a}
+  .lnk{font-size:13px;color:#0b5cad;background:none;border:0;padding:0;margin-top:6px;cursor:pointer}
+  label{display:block;font-size:13px;color:#57606a;margin:10px 0 4px}
+  input,select{width:100%;padding:10px;border:1px solid #d0d7de;border-radius:8px;font-size:16px;background:#fff}
+  .err{color:#d1242f;font-size:14px;margin-top:10px;white-space:pre-line}
+  .okmsg{color:#1a7f37;font-size:14px;margin-top:10px}
+  .save{margin-top:14px;width:100%;background:#1f3a5f;color:#fff;border:0;border-radius:10px;padding:12px;font-size:16px}
+  .hint{font-size:12px;color:#8c959f;margin-top:4px}
+</style>
+<div class="panel">
+  <header><b>TBM 판정</b><button id="big" title="크게/작게">⇕</button><button id="cfg" title="설정">⚙</button><button id="min" title="접기">▁</button><button id="x" title="닫기">✕</button></header>
+  <div class="body" id="body"></div>
+</div>`;
+  document.documentElement.appendChild(host);
+  const $ = (sel) => root.querySelector(sel);
+  const panel = $(".panel"), bodyEl = $("#body");
+
+  const cards = {}; // id → {detail, state, findings, notes}
+  let running = false, lastReport = "", started = 0, runs = 0, lastStatus = "";
+
+  function cardHTML(c) {
+    const w = c.detail.work_id || {};
+    const st = c.state;
+    let html = `<div class="h">${esc(c.detail.id)} ${esc(w.worker_name)} ${esc(w.work_grade)} <span class="badge b${st}">${st}</span></div>
+      <div class="n" style="font-size:13px;color:#57606a">${esc(w.work_name)}</div>`;
+    (c.findings || []).forEach((f, i) => {
+      const [no, lv, now, fix] = f;
+      const title = CRITERIA?.items.find((x) => x.no === no)?.["점검항목"];
+      html += `<div class="f"><div class="t">${"①②③④⑤⑥⑦⑧⑨⑩"[i] || "-"} ${esc(no)}${/^\d+$/.test(no) ? "번" : ""} ${esc(title || "")}${lv === "확인필요" && st === "미흡" ? " (확인필요)" : ""}</div>
+        <div class="n">현재: ${esc(now)}</div>${fix ? `<div class="x">조치: ${esc(fix)}</div>` : ""}</div>`;
+    });
+    (c.notes || []).forEach((n) => { html += `<div class="note">※ ${esc(n)}</div>`; });
+    if (c.detail.__thumbs?.length) {
+      html += `<button class="lnk" data-ph="${c.detail.id}">사진 보기 ▾</button><div class="photos" id="ph${c.detail.id}">` +
+        c.detail.__thumbs.map((t) => `<figure><img src="${t.url}"><figcaption>${esc(t.label)}</figcaption></figure>`).join("") + `</div>`;
+    }
+    return html;
+  }
+
+  function renderMain(statusText = "") {
+    const order = { 미흡: 0, 확인필요: 1, 직접확인: 2, 대기중: 3, 적합: 4 };
+    const list = Object.values(cards).sort((a, b) => order[a.state] - order[b.state] || a.detail.id - b.detail.id);
+    const cnt = (s) => list.filter((c) => c.state === s).length;
+    const done = list.length && !running;
+    bodyEl.innerHTML = `
+      <div class="cond">${settings.apiKey ? `API 키 ${esc(maskKey(settings.apiKey))} · ` : `<b style="color:#d1242f">API 키 없음 → ⚙ 설정</b> · `}${esc(today())} · ${esc(settings.company_name)} / ${esc(settings.skt_area || "전체")} / ${esc(settings.region_name || "전체")} / ${esc(settings.team_name || "전체")} · 대기 건</div>
+      <div class="row"><button class="go" id="go" ${running ? "disabled" : ""}>${running ? "판정 중…" : "판정 시작"}</button></div>
+      <div class="status">${esc(statusText)}</div>
+      ${done ? `<div class="sum">대기 ${list.length}건 — 미흡 ${cnt("미흡")} · 확인필요 ${cnt("확인필요")} · 적합 ${cnt("적합")}<br>
+        <span style="font-weight:400;font-size:13px;color:#57606a">${Math.round((Date.now() - started) / 1000)}초 · 약 ${costKRW().toLocaleString()}원</span></div>` : ""}
+      ${list.map((c) => `<div class="card ${c.state}">${cardHTML(c)}</div>`).join("")}`;
+    $("#go").onclick = run;
+    bodyEl.querySelectorAll("[data-ph]").forEach((b) => {
+      b.onclick = () => { root.getElementById("ph" + b.dataset.ph).classList.toggle("on"); };
+    });
+  }
+
+  function renderSettings() {
+    const s = settings;
+    const f = (k, label, hint = "") => `<label>${label}</label><input id="s_${k}" value="${esc(s[k])}">${hint ? `<div class="hint">${hint}</div>` : ""}`;
+    bodyEl.innerHTML = `
+      <label>Claude API 키 ${s.apiKey ? `<span style="color:#1a7f37">(저장됨 ${esc(maskKey(s.apiKey))})</span>` : ""}</label>
+      <input id="s_apiKey" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"
+        value="${esc(s.apiKey)}" placeholder="sk-ant-..." style="font-family:monospace">
+      <button class="save" id="save1">저장</button>
+      <div id="msg"></div>
+      <div class="hint">이 휴대폰 브라우저에만 저장됩니다.</div>
+      ${f("company_name", "회사")}${f("skt_area", "영역", "빈칸 또는 '전체' = 전체")}${f("region_name", "사업장", "빈칸 또는 '전체' = 전체")}${f("team_name", "팀", "빈칸 또는 '전체' = 전체")}
+      <label>모델</label><select id="s_model">
+        ${["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"].map((m) => `<option ${m === s.model ? "selected" : ""}>${m}</option>`).join("")}
+      </select>
+      <button class="save" id="save">저장</button>
+      <div class="hint" style="margin-top:12px">버전 ${VERSION}</div>`;
+    const doSave = async () => {
+      const v = (k) => root.getElementById("s_" + k).value.replace(/\s+/g, "");
+      const t = (k) => root.getElementById("s_" + k).value.trim();
+      const key = v("apiKey");
+      const msg = root.getElementById("msg");
+      if (!key.startsWith("sk-ant-")) {
+        msg.className = "err";
+        msg.textContent = "API 키는 sk-ant- 로 시작해야 합니다. 붙여넣은 내용을 확인해 주세요.";
+        return;
+      }
+      if (location.hostname !== "safe.skons.net") {
+        msg.className = "err";
+        msg.textContent = "여기서 저장한 키는 이 사이트에서만 쓰입니다. safe.skons.net TBM 현황 화면에서 북마크를 눌러 저장해 주세요.";
+        return;
+      }
+      const err = await saveSettings({ apiKey: key, company_name: t("company_name"), skt_area: t("skt_area"),
+        region_name: t("region_name"), team_name: t("team_name"), model: t("model") });
+      if (err) {
+        msg.className = "err";
+        msg.textContent = `이 브라우저에 저장하지 못했습니다 (${err}).\n사파리 '개인정보 보호 브라우징' 모드라면 일반 모드로 바꿔 주세요.\n지금 창을 닫기 전까지는 입력한 키로 판정할 수 있습니다.`;
+        return;
+      }
+      renderMain(`저장했습니다 ✓ (API 키 ${maskKey(key)})`);
+    };
+    // 아이폰에서 자판이 안 뜨는 경우: 칸을 눌러도 입력 상태가 안 되면 입력 창(prompt)을 띄운다
+    bodyEl.querySelectorAll("input").forEach((inp) => {
+      inp.addEventListener("click", () => {
+        setTimeout(() => {
+          if (root.activeElement === inp) return;
+          const label = inp.previousElementSibling?.textContent?.trim() || "입력";
+          const v = window.prompt(label, inp.value);
+          if (v !== null) inp.value = v;
+        }, 350);
+      });
+    });
+    $("#save").onclick = doSave;
+    $("#save1").onclick = doSave;
+    root.getElementById("s_apiKey").addEventListener("keydown", (e) => { if (e.key === "Enter") doSave(); });
+  }
+
+  function buildReport() {
+    const order = { 미흡: 0, 확인필요: 1, 직접확인: 2, 대기중: 3, 적합: 4 };
+    return Object.values(cards).sort((a, b) => order[a.state] - order[b.state]).map((c) => {
+      const w = c.detail.work_id || {};
+      const lines = [`■ ${c.detail.id} ${w.worker_name} ${w.work_grade} ${w.work_name} — ${c.state}`];
+      (c.findings || []).forEach(([no, lv, now, fix]) => lines.push(`  - ${no} [${lv}] 현재: ${now}${fix ? ` / 조치: ${fix}` : ""}`));
+      (c.notes || []).forEach((n) => lines.push(`  ※ ${n}`));
+      return lines.join("\n");
+    }).join("\n");
+  }
+
+  async function run() {
+    if (running) return;
+    if (!settings.apiKey) { renderSettings(); return; }
+    // 주소 형식(끝의 / 유무 등)과 관계없이, TBM 목록 화면의 [검색] 버튼과 표가 있으면 진행한다
+    const onTbm = /\/safety-activity\/tbm\/?$/.test(location.pathname) || (findButton("검색") && document.querySelector("table"));
+    if (location.hostname !== "safe.skons.net") {
+      renderMain(`여기는 ${location.hostname} 입니다.\n이 북마크는 안전관리 시스템(safe.skons.net)에 로그인한 뒤 「TBM 현황」 화면에서 눌러야 합니다.\n(API 키도 그 화면에서 저장해야 합니다)`);
+      return;
+    }
+    if (!onTbm) {
+      renderMain(`TBM 현황 화면이 아닙니다 (지금 주소: ${location.pathname}).\n왼쪽 메뉴 TBM → TBM 현황으로 이동한 뒤 북마크를 다시 눌러 주세요.`);
+      return;
+    }
+    running = true; started = Date.now(); usage.length = 0;
+    for (const k of Object.keys(cards)) delete cards[k];
+    let status = "조회 중…";
+    const log = (m) => { status = m; renderMain(status); };
+    renderMain(status);
+    try {
+      const criteria = await loadCriteria();
+      const jobs = [];
+      let slots = settings.concurrency;
+      const queue = [];
+      const acquire = () => new Promise((r) => { if (slots > 0) { slots--; r(); } else queue.push(r); });
+      const release = () => { const n = queue.shift(); if (n) n(); else slots++; };
+
+      const rows = await collect((detail) => {
+        cards[detail.id] = { detail, state: "대기중", findings: [], notes: [] };
+        renderMain(status);
+        jobs.push((async () => {
+          await acquire();
+          try {
+            const v = await judgeOne(detail, criteria);
+            cards[detail.id].ai = v;
+          } catch (e) {
+            cards[detail.id].err = e.message;
+          } finally { release(); }
+        })());
+      }, log);
+      log(`AI 판정 중… (${Object.keys(cards).length}건)`);
+      await Promise.all(jobs);
+
+      const dupOf = findDuplicates(rows.filter((r) => r.is_approved === "대기"));
+      for (const c of Object.values(cards)) {
+        const { f, notes } = ruleChecks(c.detail, dupOf);
+        const seen = new Set(f.map((x) => x[0] + x[1]));
+        if (c.err) f.push(["AI 판정", "확인필요", c.err, ""]);
+        else for (const x of c.ai?.findings || []) if (!seen.has(x.no + x.level)) f.push([x.no, x.level, x.reason, x.fix]);
+        const order = { 미흡: 0, 확인필요: 1 };
+        c.findings = f.sort((a, b) => order[a[1]] - order[b[1]]);
+        c.notes = notes;
+        c.state = f.some((x) => x[1] === "미흡") ? "미흡" : f.length ? "확인필요" : "적합";
+      }
+      status = Object.keys(cards).length ? "" : trace.length ? `상세를 열지 못했습니다: ${trace.join(", ")}` : "오늘 대기 건이 없습니다.";
+    } catch (e) {
+      status = `오류: ${e.message}${trace.length ? `\n(${trace.join(", ")})` : ""}\n[${navigator.userAgent.match(/(iPhone|Android)[^;)]*/)?.[0] || "PC"}, 버전 ${VERSION}]`;
+    } finally {
+      running = false;
+      lastReport = buildReport();
+      lastStatus = status;
+      runs++;
+      renderMain(status);
+    }
+  }
+
+  $("#x").onclick = () => { host.style.display = "none"; };
+  $("#min").onclick = () => panel.classList.toggle("min");
+  $("#big").onclick = () => { panel.classList.remove("min"); panel.classList.toggle("big"); };
+  $("#cfg").onclick = () => (bodyEl.querySelector("#s_apiKey") ? renderMain() : renderSettings());
+
+  window.__tbmJudge = {
+    show: () => { host.style.display = ""; panel.classList.remove("min"); },
+    run,
+    get running() { return running; },
+    get report() { return lastReport; },
+    get status() { return lastStatus; },
+    get runs() { return runs; },
+    get cost() { return costKRW(); },
+  };
+  (async () => {
+    if (!settings.apiKey && !TEST) {
+      try { Object.assign(settings, JSON.parse((await idbGet()) || "{}")); } catch { /* 무시 */ }
+    }
+    settings.apiKey ? renderMain() : renderSettings();
+    if (TEST?.autorun) run();
+  })();
+})();
