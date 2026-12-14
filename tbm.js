@@ -9,7 +9,7 @@
   "use strict";
   if (window.__tbmJudge) { window.__tbmJudge.show(); return; }
 
-  const VERSION = "2026-12-14j";
+  const VERSION = "2026-12-14k";
   const TEST = window.TBM_JUDGE_TEST || null;
   const SCRIPT_SRC = (document.currentScript && document.currentScript.src) || "";
   // 스크립트가 있는 폴더 (Netlify: 사이트 루트, GitHub Pages: /tbm-judge/)
@@ -473,60 +473,43 @@ ${rows}
     });
   }
 
-  function renderSettings() {
+  /* 설정: 입력칸 대신 [변경] 버튼 → 휴대폰 기본 입력 창(prompt). 사이트 설정 때문에 자판이 막히는 문제를 피한다. */
+  function renderSettings(msgText = "", isErr = false) {
     const s = settings;
-    const f = (k, label, hint = "") => `<label>${label}</label><input id="s_${k}" value="${esc(s[k])}">${hint ? `<div class="hint">${hint}</div>` : ""}`;
+    const FIELDS = [
+      ["apiKey", "Claude API 키", "sk-ant- 로 시작하는 키 전체를 붙여넣으세요"],
+      ["company_name", "회사", "예: SKO"],
+      ["skt_area", "영역", "예: 수도권 (빈칸 또는 '전체' = 전체)"],
+      ["region_name", "사업장", "예: 치국설계, 강남Access (빈칸 또는 '전체' = 전체)"],
+      ["team_name", "팀", "예: 강북치국설계팀 (빈칸 또는 '전체' = 전체)"],
+      ["model", "모델", "claude-opus-5-5 / claude-sonnet-5-5 / claude-haiku-5-5"],
+    ];
+    const shown = (k) => k === "apiKey" ? (s.apiKey ? `저장됨 ${maskKey(s.apiKey)}` : "없음") : (s[k] || "전체");
     bodyEl.innerHTML = `
-      <label>Claude API 키 ${s.apiKey ? `<span style="color:#1a7f37">(저장됨 ${esc(maskKey(s.apiKey))})</span>` : ""}</label>
-      <input id="s_apiKey" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"
-        value="${esc(s.apiKey)}" placeholder="sk-ant-..." style="font-family:monospace">
-      <button class="save" id="save1">저장</button>
-      <div id="msg"></div>
-      <div class="hint">이 휴대폰 브라우저에만 저장됩니다.</div>
-      ${f("company_name", "회사")}${f("skt_area", "영역", "빈칸 또는 '전체' = 전체")}${f("region_name", "사업장", "빈칸 또는 '전체' = 전체")}${f("team_name", "팀", "빈칸 또는 '전체' = 전체")}
-      <label>모델</label><select id="s_model">
-        ${["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"].map((m) => `<option ${m === s.model ? "selected" : ""}>${m}</option>`).join("")}
-      </select>
-      <button class="save" id="save">저장</button>
-      <div class="hint" style="margin-top:12px">버전 ${VERSION}</div>`;
-    const doSave = async () => {
-      const v = (k) => root.getElementById("s_" + k).value.replace(/\s+/g, "");
-      const t = (k) => root.getElementById("s_" + k).value.trim();
-      const key = v("apiKey");
-      const msg = root.getElementById("msg");
-      if (!key.startsWith("sk-ant-")) {
-        msg.className = "err";
-        msg.textContent = "API 키는 sk-ant- 로 시작해야 합니다. 붙여넣은 내용을 확인해 주세요.";
-        return;
-      }
-      if (location.hostname !== "safe.skons.net") {
-        msg.className = "err";
-        msg.textContent = "여기서 저장한 키는 이 사이트에서만 쓰입니다. safe.skons.net TBM 현황 화면에서 북마크를 눌러 저장해 주세요.";
-        return;
-      }
-      const err = await saveSettings({ apiKey: key, company_name: t("company_name"), skt_area: t("skt_area"),
-        region_name: t("region_name"), team_name: t("team_name"), model: t("model") });
-      if (err) {
-        msg.className = "err";
-        msg.textContent = `이 브라우저에 저장하지 못했습니다 (${err}).\n사파리 '개인정보 보호 브라우징' 모드라면 일반 모드로 바꿔 주세요.\n지금 창을 닫기 전까지는 입력한 키로 판정할 수 있습니다.`;
-        return;
-      }
-      renderMain(`저장했습니다 ✓ (API 키 ${maskKey(key)})`);
-    };
-    // 아이폰에서 자판이 안 뜨는 경우: 칸을 눌러도 입력 상태가 안 되면 입력 창(prompt)을 띄운다
-    bodyEl.querySelectorAll("input").forEach((inp) => {
-      inp.addEventListener("click", () => {
-        setTimeout(() => {
-          if (root.activeElement === inp) return;
-          const label = inp.previousElementSibling?.textContent?.trim() || "입력";
-          const v = window.prompt(label, inp.value);
-          if (v !== null) inp.value = v;
-        }, 350);
-      });
+      ${msgText ? `<div class="${isErr ? "err" : "okmsg"}" style="margin:0 0 10px">${esc(msgText)}</div>` : ""}
+      ${FIELDS.map(([k, label]) => `
+        <div style="display:flex;align-items:center;gap:8px;background:#fff;border-radius:10px;padding:10px 12px;margin-bottom:8px">
+          <div style="flex:1;min-width:0"><div style="font-size:13px;color:#57606a">${label}</div>
+            <div style="font-weight:600;word-break:break-all">${esc(shown(k))}</div></div>
+          <button data-k="${k}" style="background:#1f3a5f;color:#fff;border:0;border-radius:8px;padding:10px 14px;font-size:15px">변경</button>
+        </div>`).join("")}
+      <button class="save" id="done">완료 (판정 화면으로)</button>
+      <div class="hint" style="margin-top:12px">값은 이 휴대폰 브라우저에만 저장됩니다 · 버전 ${VERSION}</div>`;
+    bodyEl.querySelectorAll("button[data-k]").forEach((b) => {
+      b.onclick = async () => {
+        const [k, label, hint] = FIELDS.find((f) => f[0] === b.dataset.k);
+        const v0 = window.prompt(`${label}\n${hint}`, k === "apiKey" ? "" : s[k] || "");
+        if (v0 === null) return;
+        let v = k === "apiKey" ? v0.replace(/\s+/g, "") : v0.trim();
+        if (k === "apiKey" && !v.startsWith("sk-ant-")) return renderSettings("API 키는 sk-ant- 로 시작해야 합니다. 키 전체를 다시 붙여넣어 주세요.", true);
+        if (k === "model" && !["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"].includes(v)) return renderSettings("모델 이름이 맞지 않습니다.", true);
+        if (location.hostname !== "safe.skons.net") return renderSettings("safe.skons.net TBM 현황 화면에서 북마크를 눌러 설정해 주세요.", true);
+        const err = await saveSettings({ [k]: v });
+        if (err) return renderSettings(`저장하지 못했습니다 (${err}). 이 창을 닫기 전까지는 입력한 값으로 판정할 수 있습니다.`, true);
+        renderSettings(`${label} 저장했습니다 ✓`);
+      };
     });
-    $("#save").onclick = doSave;
-    $("#save1").onclick = doSave;
-    root.getElementById("s_apiKey").addEventListener("keydown", (e) => { if (e.key === "Enter") doSave(); });
+    $("#done").onclick = () => renderMain();
   }
 
   function buildReport() {
@@ -608,7 +591,7 @@ ${rows}
   $("#x").onclick = () => { host.style.display = "none"; };
   $("#min").onclick = () => panel.classList.toggle("min");
   $("#big").onclick = () => { panel.classList.remove("min"); panel.classList.toggle("big"); };
-  $("#cfg").onclick = () => (bodyEl.querySelector("#s_apiKey") ? renderMain() : renderSettings());
+  $("#cfg").onclick = () => (bodyEl.querySelector("#done") ? renderMain() : renderSettings());
 
   window.__tbmJudge = {
     show: () => { host.style.display = ""; panel.classList.remove("min"); },

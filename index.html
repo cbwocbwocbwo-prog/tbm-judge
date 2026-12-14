@@ -42,6 +42,7 @@
     <div class="muted">API 키를 북마크 코드 안에 넣습니다. 키는 이 화면에서만 코드로 만들어지고, 어디에도 전송되지 않습니다.</div>
     <input id="key" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"
       placeholder="sk-ant-... (전체 붙여넣기)" style="width:100%;padding:10px;font-size:16px;border:1px solid #d0d7de;border-radius:8px;box-sizing:border-box;margin-top:8px;font-family:monospace">
+    <button id="mkp" style="background:#1f3a5f">키 붙여넣기 (입력 창)</button>
     <button id="mk">키 넣은 코드 만들기 + 복사</button>
     <div id="mkmsg" class="muted"></div>
     <div class="muted">※ 아이클라우드 북마크 동기화를 쓰면 다른 애플 기기에도 북마크가 함께 저장됩니다. Console에서 월 사용 한도를 걸어 두세요.</div>
@@ -88,6 +89,10 @@
     catch {
       const t = document.getElementById("code"); t.value = text; t.select(); return document.execCommand("copy");
     }
+  };
+  document.getElementById("mkp").onclick = () => {
+    const v = prompt("API 키 전체를 붙여넣으세요 (sk-ant-...)", "");
+    if (v !== null) { document.getElementById("key").value = v; document.getElementById("mk").click(); }
   };
   document.getElementById("mk").onclick = async () => {
     const key = document.getElementById("key").value.replace(/\s+/g, "");
