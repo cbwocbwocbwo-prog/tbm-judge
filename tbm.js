@@ -9,7 +9,7 @@
   "use strict";
   if (window.__tbmJudge) { window.__tbmJudge.show(); return; }
 
-  const VERSION = "2026-12-14k";
+  const VERSION = "2026-12-14l";
   const TEST = window.TBM_JUDGE_TEST || null;
   const SCRIPT_SRC = (document.currentScript && document.currentScript.src) || "";
   // 스크립트가 있는 폴더 (Netlify: 사이트 루트, GitHub Pages: /tbm-judge/)
@@ -602,6 +602,15 @@ ${rows}
     get runs() { return runs; },
     get cost() { return costKRW(); },
   };
+  // 다른 페이지(빈 탭 등)에서 누른 경우: 판정 창 대신 TBM 현황으로 가는 버튼만 보여 준다
+  if (location.hostname !== "safe.skons.net" && !TEST) {
+    bodyEl.innerHTML = `<div class="err" style="margin:0 0 12px">지금 화면은 안전관리 시스템이 아닙니다${location.hostname ? ` (${esc(location.hostname)})` : " (빈 페이지)"}.</div>
+      <div style="margin-bottom:12px">① 아래 버튼으로 TBM 현황을 열고 (로그인 필요하면 로그인)<br>② <b>그 화면에서</b> 북마크 「TBM판정」을 다시 눌러 주세요.</div>
+      <button class="go" id="goTbm" style="width:100%">안전관리 시스템 TBM 현황 열기</button>`;
+    $("#goTbm").onclick = () => { location.href = "https://safe.skons.net/safety-activity/tbm/"; };
+    $("#cfg").style.display = "none";
+    return;
+  }
   (async () => {
     if (!settings.apiKey && !TEST) {
       try { Object.assign(settings, JSON.parse((await idbGet()) || "{}")); } catch { /* 무시 */ }
