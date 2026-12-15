@@ -9,7 +9,7 @@
   "use strict";
   if (window.__tbmJudge) { window.__tbmJudge.show(); return; }
 
-  const VERSION = "2026-12-14m";
+  const VERSION = "2026-12-15a";
   const TEST = window.TBM_JUDGE_TEST || null;
   const SCRIPT_SRC = (document.currentScript && document.currentScript.src) || "";
   // 스크립트가 있는 폴더 (Netlify: 사이트 루트, GitHub Pages: /tbm-judge/)
@@ -424,6 +424,11 @@ ${rows}
   .okmsg{color:#1a7f37;font-size:14px;margin-top:10px}
   .save{margin-top:14px;width:100%;background:#1f3a5f;color:#fff;border:0;border-radius:10px;padding:12px;font-size:16px}
   .hint{font-size:12px;color:#8c959f;margin-top:4px}
+  .photos img{cursor:zoom-in}
+  .viewer{position:fixed;inset:0;background:rgba(0,0,0,.93);pointer-events:auto;overflow:auto;z-index:10;touch-action:pan-x pan-y pinch-zoom;overscroll-behavior:contain;display:flex}
+  .viewer img{display:block;margin:auto;flex:none;cursor:zoom-in}
+  .viewer .vx{position:fixed;top:12px;right:12px;width:48px;height:48px;border:0;border-radius:24px;background:#fff;color:#111;font-size:22px;z-index:2}
+  .viewer .vt{position:fixed;left:12px;bottom:12px;background:rgba(0,0,0,.65);color:#fff;font-size:13px;padding:6px 10px;border-radius:8px;pointer-events:none}
 </style>
 <div class="panel">
   <header><b>TBM 판정</b><button id="big" title="크게/작게">⇕</button><button id="cfg" title="설정">⚙</button><button id="min" title="접기">▁</button><button id="x" title="닫기">✕</button></header>
@@ -431,6 +436,42 @@ ${rows}
 </div>`;
   document.documentElement.appendChild(host);
   const $ = (sel) => root.querySelector(sel);
+  /* 사진 크게 보기: 누르면 화면 전체, 다시 누르면 그 부분 확대/원래 크기, ✕ 또는 빈 곳을 누르면 닫힘 */
+  const openViewer = (src, label) => {
+    root.querySelector(".viewer")?.remove();
+    const v = document.createElement("div");
+    v.className = "viewer";
+    v.innerHTML = `<img alt=""><button class="vx" aria-label="닫기">✕</button><div class="vt"></div>`;
+    const im = v.querySelector("img");
+    v.querySelector(".vt").textContent = `${label} · 사진을 누르면 확대`;
+    let big = false, fit = 0;
+    const onKey = (e) => { if (e.key === "Escape") close(); };
+    const close = () => { v.remove(); window.removeEventListener("keydown", onKey, true); };
+    im.onload = () => {
+      const w = im.naturalWidth, h = im.naturalHeight, W = v.clientWidth, H = v.clientHeight;
+      fit = h > 2.2 * w ? Math.min(W, 700) : Math.min(W, H * w / h); // 세로로 긴 체크리스트는 폭에 맞추고 스크롤
+      im.style.width = fit + "px";
+    };
+    im.onclick = (e) => {
+      const r = im.getBoundingClientRect();
+      const fx = (e.clientX - r.left) / r.width, fy = (e.clientY - r.top) / r.height;
+      big = !big;
+      im.style.width = (big ? fit * 2.5 : fit) + "px";
+      im.style.cursor = big ? "zoom-out" : "zoom-in";
+      const n = im.getBoundingClientRect();
+      v.scrollLeft += n.left + fx * n.width - v.clientWidth / 2;
+      v.scrollTop += n.top + fy * n.height - v.clientHeight / 2;
+    };
+    v.onclick = (e) => { if (e.target === v) close(); };
+    v.querySelector(".vx").onclick = close;
+    window.addEventListener("keydown", onKey, true);
+    root.appendChild(v);
+    im.src = src;
+  };
+  root.addEventListener("click", (e) => {
+    const im = e.target.closest?.(".photos img");
+    if (im) openViewer(im.src, im.closest("figure")?.querySelector("figcaption")?.textContent || "사진");
+  });
   const panel = $(".panel"), bodyEl = $("#body");
 
   const cards = {}; // id → {detail, state, findings, notes}
