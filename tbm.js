@@ -1,7 +1,7 @@
 /* TBM 충실도 판정 — 북마크로 safe.skons.net 화면 위에서 실행한다.
  *
  * - 로그인은 사이트에 이미 되어 있는 상태를 그대로 쓴다(아이디·비밀번호·토큰을 읽거나 보내지 않음).
- * - 사이트가 스스로 보내는 목록 요청의 조회조건(날짜·조직·승인여부=대기)만 바꿔 넣고, 응답 내용을 받는다.
+ * - 사이트가 스스로 보내는 목록 요청의 조회조건(날짜·조직·승인여부)만 바꿔 넣고, 응답 내용을 받는다.
  * - 사진은 이 화면에서 직접 받고(10분 유효), 축소한 뒤 Claude API로 보낸다.
  * - API 키는 이 휴대폰 브라우저(localStorage)에만 저장한다.
  */
@@ -9,7 +9,7 @@
   "use strict";
   if (window.__tbmJudge) { window.__tbmJudge.show(); return; }
 
-  const VERSION = "2026-12-16b";
+  const VERSION = "2026-12-17a";
   const TEST = window.TBM_JUDGE_TEST || null;
   const SCRIPT_SRC = (document.currentScript && document.currentScript.src) || "";
   // 스크립트가 있는 폴더 (Netlify: 사이트 루트, GitHub Pages: /tbm-judge/)
@@ -21,9 +21,12 @@
   const FALLBACK_MODELS = new Set(["claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5", "claude-fable-5-2", "claude-fable-5-1"]);
   const PRICE = { "claude-opus-5-5": [4, 20], "claude-sonnet-5-5": [2, 10], "claude-haiku-5-5": [0.1, 0.5] };
   const KRW = 1400;
+  const LIMIT_MIN = 25; // 승인된 건은 등록 후 이 시간(분)까지만 판정한다(수정할 시간을 남기려고)
+  const WON_PER_ITEM = { "claude-opus-5-5": 90, "claude-sonnet-5-5": 35, "claude-haiku-5-5": 3 };
   const IMG_ORDER = ["작업장 전경", "현장위험성평가 입간판사진", "보호구 사진(안전모)", "보호구 사진(안전화)"];
   const DEFAULTS = {
     apiKey: "", model: "claude-opus-5-5", effort: "medium", concurrency: 4,
+    includeApproved: false,
     company_name: "SKO", skt_area: "수도권", region_name: "치국설계", team_name: "강북치국설계팀",
   };
 
@@ -47,8 +50,8 @@
       tx.onerror = () => reject(tx.error);
     };
   });
-  const idbGet = () => idb("readonly", (st) => st.get(STORE)).catch(() => null);
-  const idbSet = (v) => idb("readwrite", (st) => st.put(v, STORE));
+  const idbGet = (key = STORE) => idb("readonly", (st) => st.get(key)).catch(() => null);
+  const idbSet = (v, key = STORE) => idb("readwrite", (st) => st.put(v, key));
 
   /** 저장 → 성공하면 "", 실패하면 이유 문자열 */
   const saveSettings = async (s) => {
@@ -65,6 +68,26 @@
       ok = ok || JSON.parse((await idbGet()) || "{}").apiKey === settings.apiKey;
     } catch (e) { errs.push("IndexedDB: " + (e.name || e)); }
     return ok ? "" : errs.join(", ") || "저장 후 다시 읽기 실패";
+  };
+  /* 오늘 판정한 결과 저장: 내용이 그대로인 건은 다시 API를 부르지 않는다. 날짜가 바뀌면 비운다. */
+  const RESULTS = "tbmJudge.results";
+  let saved = { date: "", items: {} }; // items: id → {fp, ai, at}
+  const parseSaved = (t) => {
+    try { const o = JSON.parse(t || "{}"); if (o.date === today() && o.items) return o; } catch { /* 무시 */ }
+    return { date: today(), items: {} };
+  };
+  const loadSaved = async () => {
+    let ls = null;
+    try { ls = localStorage.getItem(RESULTS); } catch { /* 무시 */ }
+    const a = parseSaved(ls), b = parseSaved(await idbGet(RESULTS));
+    saved = { date: today(), items: b.items };
+    for (const [id, x] of Object.entries(a.items)) if (!(saved.items[id]?.at > x.at)) saved.items[id] = x;
+  };
+  const putSaved = async (id, x) => {
+    saved.items[id] = x;
+    const t = JSON.stringify(saved);
+    try { localStorage.setItem(RESULTS, t); } catch { /* 무시 */ }
+    try { await idbSet(t, RESULTS); } catch { /* 무시 */ }
   };
   const maskKey = (k) => (k ? `…${k.slice(-4)}` : "");
 
@@ -134,17 +157,22 @@
   };
 
   const trace = [];
+  let skippedOld = 0;
+  const ageMin = (r) => (Date.now() - new Date(r?.created_at).getTime()) / 60000;
+  /** 판정 대상: 대기 건 + (선택 시) 승인된 건 중 등록 후 25분 이내 */
+  const isTarget = (r) => !!TEST?.allStatus || r.is_approved === "대기"
+    || (settings.includeApproved && r.is_approved === "승인" && ageMin(r) <= LIMIT_MIN);
   async function collect(onDetail, log) {
-    trace.length = 0;
+    trace.length = 0; skippedOld = 0;
     const d = today();
     // 화면의 '전체'는 서버에서 빈 값이다. 설정에 '전체'라고 써도 빈 값으로 보낸다.
     const all = (v) => { const t = String(v ?? "").trim(); return t === "전체" ? "" : t; };
     overrides = {
       created_at_after: d, created_at_before: d,
       company_name: all(settings.company_name), skt_area: all(settings.skt_area),
-      region_name: all(settings.region_name), team_name: all(settings.team_name), is_approved: "대기",
+      region_name: all(settings.region_name), team_name: all(settings.team_name),
+      is_approved: settings.includeApproved || TEST?.allStatus ? "" : "대기",
     };
-    if (TEST?.allStatus) overrides.is_approved = "";
     active = true;
     try {
       const btn = findButton("검색");
@@ -153,12 +181,12 @@
       btn.click();
       let body = await p;
       const rows = [];
-      log(`대기 ${body.count}건 확인 (표 ${document.querySelectorAll("tbody tr").length}줄)`);
+      log(`${settings.includeApproved ? "오늘 등록" : "대기"} ${body.count}건 확인 (표 ${document.querySelectorAll("tbody tr").length}줄)`);
       for (;;) {
         await sleep(400);
         rows.push(...body.results);
         for (const r of body.results) {
-          if (r.is_approved !== "대기" && !TEST?.allStatus) continue;
+          if (!isTarget(r)) { if (r.is_approved === "승인") skippedOld++; continue; }
           if (TEST?.limit && rows.length && Object.keys(cards).length >= TEST.limit) break;
           const tr = findRow(r.id);
           if (!tr) { log(`${r.id}: 화면 표에서 행을 찾지 못함 (표 ${document.querySelectorAll("tbody tr").length}줄)`); trace.push(`${r.id} 행 없음`); continue; }
@@ -171,6 +199,8 @@
           onDetail(detail, rows);
         }
         if (!body.next) break;
+        // 목록은 최신 등록순이다. 이 쪽의 마지막 건이 이미 시간이 지났으면 다음 쪽은 볼 필요가 없다.
+        if (settings.includeApproved && !TEST?.allStatus && ageMin(body.results[body.results.length - 1]) > LIMIT_MIN) break;
         const nb = document.querySelector('button[aria-label="Go to next page"]');
         if (!nb) break;
         p = waitFor((u) => LIST_RE.test(u));
@@ -356,22 +386,36 @@ ${rows}
     try { return JSON.parse(text); } catch { throw new Error(`AI 응답 해석 실패 (${j.stop_reason})`); }
   }
 
-  async function judgeOne(d, criteria) {
+  /** AI에 보내는 내용(입력값 + 사진 파일)이 바뀌었는지 비교하는 값. 사진 주소의 서명(? 뒤)은 매번 바뀌므로 뺀다. */
+  const fingerprint = (d) => {
+    const photos = (d.tbm_act_images || []).map((i) => `${i.description}=${String(i.photo).split("?")[0].split("/").slice(3).join("/")}`).sort();
+    const t = `${summarize(d)}\n${photos.join("\n")}`;
+    let a = 5381, b = 52711;
+    for (let i = 0; i < t.length; i++) { const c = t.charCodeAt(i); a = (a * 33) ^ c; b = (b * 31 + c) | 0; }
+    return `${t.length}-${(a >>> 0).toString(36)}-${(b >>> 0).toString(36)}`;
+  };
+
+  /** 사진을 한 번만 받아 d에 보관한다(화면 표시와 판정이 같이 씀) */
+  async function loadPhotos(d) {
+    if (d.__photos) return d.__photos;
     const imgs = [...(d.tbm_act_images || [])].sort((a, b) => {
       const ia = IMG_ORDER.indexOf(a.description), ib = IMG_ORDER.indexOf(b.description);
       return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
     });
+    const photos = [];
+    for (const img of imgs) photos.push({ img, blob: await loadPhoto(img) });
+    d.__thumbs = photos.map((p) => ({ label: p.img.description, url: URL.createObjectURL(p.blob) }));
+    return (d.__photos = photos);
+  }
+
+  async function judgeOne(d, criteria) {
     const content = [{ type: "text", text: summarize(d) }];
-    const thumbs = [];
-    for (const img of imgs) {
-      const blob = await loadPhoto(img);
-      thumbs.push({ label: img.description, url: URL.createObjectURL(blob) });
+    for (const { img, blob } of await loadPhotos(d)) {
       const parts = await toParts(blob);
       content.push({ type: "text", text: `[사진: ${img.description}]` + (parts.length > 1 ? ` (${parts.length}조각, 위→아래 순)` : "") });
       for (const b64 of parts) content.push({ type: "image", source: { type: "base64", media_type: "image/jpeg", data: b64 } });
     }
     content.push({ type: "text", text: "위 TBM 1건을 점검기준으로 판정하세요." });
-    d.__thumbs = thumbs;
     return callClaude(buildSystem(criteria), content);
   }
 
@@ -412,6 +456,9 @@ ${rows}
   .row{display:flex;gap:8px;align-items:center;margin-bottom:10px}
   .go{flex:1;background:#1f6feb;color:#fff;border:0;border-radius:10px;padding:14px;font-size:17px;font-weight:700;cursor:pointer}
   .go:disabled{background:#8aa4c8}
+  .seg{display:flex;margin-bottom:10px;border:1px solid #1f3a5f;border-radius:8px;overflow:hidden}
+  .seg button{flex:1;border:0;background:#fff;color:#1f3a5f;padding:9px 6px;font-size:14px;cursor:pointer}
+  .seg button.on{background:#1f3a5f;color:#fff;font-weight:700}
   .cond{font-size:13px;color:#57606a;margin-bottom:10px}
   .status{font-size:13px;color:#57606a;white-space:pre-line;margin:6px 0 10px}
   .sum{background:#fff;border-radius:10px;padding:10px 12px;margin-bottom:10px;font-weight:600}
@@ -485,11 +532,23 @@ ${rows}
   const cards = {}; // id → {detail, state, findings, notes}
   let running = false, lastReport = "", started = 0, runs = 0, lastStatus = "";
 
+  const hm = (t) => new Date(t).toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit", hour12: false });
+  const apText = (d) => (d.is_approved === "승인" && d.approval_process?.status === "자동승인" ? "자동승인" : d.is_approved);
+  function metaText(c) {
+    const d = c.detail, out = [apText(d)];
+    if (d.created_at) out.push(`${hm(d.created_at)} 등록`);
+    if (d.edit_deadline) out.push(new Date(d.edit_deadline) > new Date() ? `${hm(d.edit_deadline)}까지 수정 가능` : "수정 마감");
+    if (c.src === "saved") out.push(`저장된 결과(${hm(c.at)} 판정)`);
+    if (c.src === "changed") out.push("수정됨 → 새로 판정");
+    return out.join(" · ");
+  }
+
   function cardHTML(c) {
     const w = c.detail.work_id || {};
     const st = c.state;
     let html = `<div class="h">${esc(c.detail.id)} ${esc(w.worker_name)} ${esc(w.work_grade)} <span class="badge b${st}">${st}</span></div>
-      <div class="n" style="font-size:13px;color:#57606a">${esc(w.work_name)}</div>`;
+      <div class="n" style="font-size:13px;color:#57606a">${esc(w.work_name)}</div>
+      <div class="n" style="font-size:13px;color:#57606a">${esc(metaText(c))}</div>`;
     (c.findings || []).forEach((f, i) => {
       const [no, lv, now, fix] = f;
       const title = CRITERIA?.items.find((x) => x.no === no)?.["점검항목"];
@@ -501,8 +560,11 @@ ${rows}
       html += `<button class="lnk" data-ph="${c.detail.id}">사진 보기 ▾</button><div class="photos" id="ph${c.detail.id}">` +
         c.detail.__thumbs.map((t) => `<figure><img src="${t.url}"><figcaption>${esc(t.label)}</figcaption></figure>`).join("") + `</div>`;
     }
+    if (!running) html += ` <button class="lnk" data-re="${c.detail.id}" style="margin-left:12px">다시 판정 (약 ${wonPerItem()}원)</button>`;
     return html;
   }
+
+  const wonPerItem = () => WON_PER_ITEM[settings.model] || 90;
 
   function renderMain(statusText = "") {
     const order = { 미흡: 0, 확인필요: 1, 직접확인: 2, 대기중: 3, 적합: 4 };
@@ -510,13 +572,18 @@ ${rows}
     const cnt = (s) => list.filter((c) => c.state === s).length;
     const done = list.length && !running;
     bodyEl.innerHTML = `
-      <div class="cond">${settings.apiKey ? `API 키 ${esc(maskKey(settings.apiKey))} · ` : `<b style="color:#d1242f">API 키 없음 → ⚙ 설정</b> · `}${esc(today())} · ${esc(settings.company_name)} / ${esc(settings.skt_area || "전체")} / ${esc(settings.region_name || "전체")} / ${esc(settings.team_name || "전체")} · 대기 건</div>
+      <div class="cond">${settings.apiKey ? `API 키 ${esc(maskKey(settings.apiKey))} · ` : `<b style="color:#d1242f">API 키 없음 → ⚙ 설정</b> · `}${esc(today())} · ${esc(settings.company_name)} / ${esc(settings.skt_area || "전체")} / ${esc(settings.region_name || "전체")} / ${esc(settings.team_name || "전체")}</div>
+      <div class="seg"><button data-inc="0" class="${settings.includeApproved ? "" : "on"}" ${running ? "disabled" : ""}>대기만</button><button data-inc="1" class="${settings.includeApproved ? "on" : ""}" ${running ? "disabled" : ""}>승인 건도 (등록 ${LIMIT_MIN}분 이내)</button></div>
       <div class="row"><button class="go" id="go" ${running ? "disabled" : ""}>${running ? "판정 중…" : "판정 시작"}</button></div>
       <div class="status">${esc(statusText)}</div>
-      ${done ? `<div class="sum">대기 ${list.length}건 — 미흡 ${cnt("미흡")} · 확인필요 ${cnt("확인필요")} · 적합 ${cnt("적합")}<br>
-        <span style="font-weight:400;font-size:13px;color:#57606a">${Math.round((Date.now() - started) / 1000)}초 · 약 ${costKRW().toLocaleString()}원</span></div>` : ""}
+      ${done ? `<div class="sum">${list.length}건 — 미흡 ${cnt("미흡")} · 확인필요 ${cnt("확인필요")} · 적합 ${cnt("적합")}<br>
+        <span style="font-weight:400;font-size:13px;color:#57606a">${Math.round((Date.now() - started) / 1000)}초 · 새로 판정 ${usage.length}건 약 ${costKRW().toLocaleString()}원 · 저장된 결과 ${list.filter((c) => c.src === "saved").length}건 0원</span></div>` : ""}
       ${list.map((c) => `<div class="card ${c.state}">${cardHTML(c)}</div>`).join("")}`;
     $("#go").onclick = run;
+    bodyEl.querySelectorAll("[data-inc]").forEach((b) => {
+      b.onclick = async () => { await saveSettings({ includeApproved: b.dataset.inc === "1" }); renderMain(statusText); };
+    });
+    bodyEl.querySelectorAll("[data-re]").forEach((b) => { b.onclick = () => rejudge(b.dataset.re); });
     bodyEl.querySelectorAll("[data-ph]").forEach((b) => {
       b.onclick = () => { root.getElementById("ph" + b.dataset.ph).classList.toggle("on"); };
     });
@@ -572,6 +639,46 @@ ${rows}
     }).join("\n");
   }
 
+  let dupOf = {};
+  /** AI로 판정하고 결과를 저장한다. 실패한 건은 저장하지 않으므로 다음에 다시 판정한다. */
+  async function judgeCard(c, criteria) {
+    try {
+      const ai = await judgeOne(c.detail, criteria);
+      Object.assign(c, { ai, at: Date.now(), err: "" });
+      await putSaved(c.detail.id, { fp: c.fp, ai, at: c.at });
+    } catch (e) { c.err = e.message; }
+  }
+  /** AI 결과 + 규칙 점검(사진 누락·중복)을 합쳐 최종 상태를 정한다 */
+  function settle(c) {
+    const { f, notes } = ruleChecks(c.detail, dupOf);
+    const seen = new Set(f.map((x) => x[0] + x[1]));
+    if (c.err) f.push(["AI 판정", "확인필요", c.err, ""]);
+    else for (const x of c.ai?.findings || []) if (!seen.has(x.no + x.level)) f.push([x.no, x.level, x.reason, x.fix]);
+    const order = { 미흡: 0, 확인필요: 1 };
+    c.findings = f.sort((a, b) => order[a[1]] - order[b[1]]);
+    c.notes = notes;
+    c.state = f.some((x) => x[1] === "미흡") ? "미흡" : f.length ? "확인필요" : "적합";
+  }
+  /** [다시 판정] 버튼: 이 건만 AI로 다시 판정 */
+  async function rejudge(id) {
+    const c = cards[id];
+    if (!c || running) return;
+    running = true; started = Date.now(); usage.length = 0;
+    const beforeErr = c.err;
+    const before = { findings: c.findings, notes: c.notes, state: c.state };
+    Object.assign(c, { state: "대기중", findings: [], notes: [] });
+    renderMain(`${id} 다시 판정 중…`);
+    try {
+      await judgeCard(c, await loadCriteria());
+      if (c.err) throw new Error(c.err);
+      c.src = "new"; lastStatus = "";
+      settle(c);
+    } catch (e) { Object.assign(c, before, { err: beforeErr }); lastStatus = `오류: ${e.message}`; }
+    running = false;
+    lastReport = buildReport();
+    renderMain(lastStatus);
+  }
+
   async function run() {
     if (running) return;
     if (!settings.apiKey) { renderSettings(); return; }
@@ -592,40 +699,31 @@ ${rows}
     renderMain(status);
     try {
       const criteria = await loadCriteria();
-      const jobs = [];
-      let slots = settings.concurrency;
-      const queue = [];
-      const acquire = () => new Promise((r) => { if (slots > 0) { slots--; r(); } else queue.push(r); });
-      const release = () => { const n = queue.shift(); if (n) n(); else slots++; };
-
+      await loadSaved();
       const rows = await collect((detail) => {
         cards[detail.id] = { detail, state: "대기중", findings: [], notes: [] };
         renderMain(status);
-        jobs.push((async () => {
-          await acquire();
-          try {
-            const v = await judgeOne(detail, criteria);
-            cards[detail.id].ai = v;
-          } catch (e) {
-            cards[detail.id].err = e.message;
-          } finally { release(); }
-        })());
       }, log);
-      log(`AI 판정 중… (${Object.keys(cards).length}건)`);
-      await Promise.all(jobs);
 
-      const dupOf = findDuplicates(rows.filter((r) => r.is_approved === "대기"));
-      for (const c of Object.values(cards)) {
-        const { f, notes } = ruleChecks(c.detail, dupOf);
-        const seen = new Set(f.map((x) => x[0] + x[1]));
-        if (c.err) f.push(["AI 판정", "확인필요", c.err, ""]);
-        else for (const x of c.ai?.findings || []) if (!seen.has(x.no + x.level)) f.push([x.no, x.level, x.reason, x.fix]);
-        const order = { 미흡: 0, 확인필요: 1 };
-        c.findings = f.sort((a, b) => order[a[1]] - order[b[1]]);
-        c.notes = notes;
-        c.state = f.some((x) => x[1] === "미흡") ? "미흡" : f.length ? "확인필요" : "적합";
+      // 내용이 그대로인 건은 저장된 결과를 쓰고, 처음 보거나 수정된 건만 AI로 판정한다
+      const all = Object.values(cards), todo = [];
+      for (const c of all) {
+        const old = saved.items[c.detail.id];
+        c.fp = fingerprint(c.detail);
+        if (old && old.fp === c.fp) Object.assign(c, { ai: old.ai, at: old.at, src: "saved" });
+        else { c.src = old ? "changed" : "new"; todo.push(c); }
       }
-      status = Object.keys(cards).length ? "" : trace.length ? `상세를 열지 못했습니다: ${trace.join(", ")}` : "오늘 대기 건이 없습니다.";
+      log(`새로 판정 ${todo.length}건 (약 ${(todo.length * wonPerItem()).toLocaleString()}원) · 저장된 결과 ${all.length - todo.length}건 (0원)${todo.length ? "\nAI 판정 중…" : ""}`);
+      const next = [...todo];
+      await Promise.all([
+        ...Array.from({ length: Math.max(1, settings.concurrency) }, async () => { for (let c; (c = next.shift());) await judgeCard(c, criteria); }),
+        ...all.filter((c) => c.src === "saved").map((c) => loadPhotos(c.detail).catch(() => {})),
+      ]);
+
+      dupOf = findDuplicates(rows.filter((r) => cards[r.id]));
+      for (const c of all) settle(c);
+      status = Object.keys(cards).length ? "" : trace.length ? `상세를 열지 못했습니다: ${trace.join(", ")}` : settings.includeApproved ? "지금 판정할 건이 없습니다." : "오늘 대기 건이 없습니다.";
+      if (skippedOld) status += `${status ? "\n" : ""}등록 후 ${LIMIT_MIN}분이 지난 승인 건은 제외했습니다.`;
     } catch (e) {
       status = `오류: ${e.message}${trace.length ? `\n(${trace.join(", ")})` : ""}\n[${navigator.userAgent.match(/(iPhone|Android)[^;)]*/)?.[0] || "PC"}, 버전 ${VERSION}]`;
     } finally {
