@@ -9,7 +9,7 @@
   "use strict";
   if (window.__tbmJudge) { window.__tbmJudge.show(); return; }
 
-  const VERSION = "2026-12-17a";
+  const VERSION = "2026-12-17b";
   const TEST = window.TBM_JUDGE_TEST || null;
   const SCRIPT_SRC = (document.currentScript && document.currentScript.src) || "";
   // 스크립트가 있는 폴더 (Netlify: 사이트 루트, GitHub Pages: /tbm-judge/)
@@ -459,6 +459,8 @@ ${rows}
   .seg{display:flex;margin-bottom:10px;border:1px solid #1f3a5f;border-radius:8px;overflow:hidden}
   .seg button{flex:1;border:0;background:#fff;color:#1f3a5f;padding:9px 6px;font-size:14px;cursor:pointer}
   .seg button.on{background:#1f3a5f;color:#fff;font-weight:700}
+  .tm{display:inline-block;margin-top:4px;font-size:15px;font-weight:700}
+  .tm.ok{color:#0969da}.tm.soon{color:#d1242f}.tm.end{color:#8c959f}
   .cond{font-size:13px;color:#57606a;margin-bottom:10px}
   .status{font-size:13px;color:#57606a;white-space:pre-line;margin:6px 0 10px}
   .sum{background:#fff;border-radius:10px;padding:10px 12px;margin-bottom:10px;font-weight:600}
@@ -534,21 +536,31 @@ ${rows}
 
   const hm = (t) => new Date(t).toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit", hour12: false });
   const apText = (d) => (d.is_approved === "승인" && d.approval_process?.status === "자동승인" ? "자동승인" : d.is_approved);
-  function metaText(c) {
-    const d = c.detail, out = [apText(d)];
+  /** 승인 상태·등록 시각·남은 수정 시간. 파랑=수정 가능, 빨강=10분 이하, 회색=마감 */
+  function timeHTML(d) {
+    const out = [apText(d)];
     if (d.created_at) out.push(`${hm(d.created_at)} 등록`);
-    if (d.edit_deadline) out.push(new Date(d.edit_deadline) > new Date() ? `${hm(d.edit_deadline)}까지 수정 가능` : "수정 마감");
-    if (c.src === "saved") out.push(`저장된 결과(${hm(c.at)} 판정)`);
-    if (c.src === "changed") out.push("수정됨 → 새로 판정");
-    return out.join(" · ");
+    let cls = "ok";
+    if (d.edit_deadline) {
+      const left = Math.floor((new Date(d.edit_deadline) - Date.now()) / 60000);
+      cls = left < 0 ? "end" : left <= 10 ? "soon" : "ok";
+      out.push(left < 0 ? "수정 마감" : `${hm(d.edit_deadline)}까지 수정 가능 (${left}분 남음)`);
+    }
+    return `<span class="tm ${cls}">${esc(out.join(" · "))}</span>`;
   }
+  const srcText = (c) => (c.src === "saved" ? `저장된 결과(${hm(c.at)} 판정)` : c.src === "changed" ? "수정됨 → 새로 판정" : "");
+  // 화면을 열어 둔 동안 남은 시간을 계속 맞춘다(사이트·API 요청 없음)
+  setInterval(() => root.querySelectorAll("[data-tm]").forEach((e) => {
+    const c = cards[e.dataset.tm];
+    if (c) e.innerHTML = timeHTML(c.detail);
+  }), 20000);
 
   function cardHTML(c) {
     const w = c.detail.work_id || {};
     const st = c.state;
     let html = `<div class="h">${esc(c.detail.id)} ${esc(w.worker_name)} ${esc(w.work_grade)} <span class="badge b${st}">${st}</span></div>
       <div class="n" style="font-size:13px;color:#57606a">${esc(w.work_name)}</div>
-      <div class="n" style="font-size:13px;color:#57606a">${esc(metaText(c))}</div>`;
+      <div data-tm="${esc(c.detail.id)}">${timeHTML(c.detail)}</div>${srcText(c) ? `<div class="n" style="font-size:13px;color:#57606a">${esc(srcText(c))}</div>` : ""}`;
     (c.findings || []).forEach((f, i) => {
       const [no, lv, now, fix] = f;
       const title = CRITERIA?.items.find((x) => x.no === no)?.["점검항목"];
